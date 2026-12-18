@@ -69,12 +69,12 @@ async function signin(page: Page, address: string, code: string, method: "totp" 
   await expect(page).toHaveURL(/\/tickets$/);
 }
 
+const literalMarkup = 'Описание <em data-sentinel-canary="true">метка</em>';
 async function createTicket(page: Page, subject: string) {
   await page.getByRole("button", { name: "Новая заявка" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Услуга").selectOption({ label: "Рабочее место" });
   await dialog.getByLabel("Тема").fill(subject);
-  const literalMarkup = 'Описание <em data-sentinel-canary="true">метка</em>';
   await dialog.getByLabel("Описание").fill(literalMarkup);
   await dialog.getByRole("button", { name: "Создать заявку" }).click();
   await expect(page.getByRole("heading", { name: subject, exact: true })).toBeVisible();
@@ -164,6 +164,8 @@ test("HTTPS · регистрация двух пользователей, от�
     await admin.getByRole("button", { name: "Найти" }).click();
     const row = admin.getByRole("row").filter({ hasText: subject });
     await row.getByRole("link", { name: subject }).click();
+    await expect(admin.getByText(literalMarkup, { exact: true })).toBeVisible();
+    await expect(admin.locator("[data-sentinel-canary]")).toHaveCount(0);
     await admin.getByLabel("Комментарий").fill("Поддержка подключила новый кабель.");
     await admin.getByRole("button", { name: "Отправить комментарий" }).click();
     const confirmation = admin.getByRole("dialog");
@@ -255,7 +257,12 @@ test("ответы Nginx и API содержат заголовки, огран�
   expect((await missing.json()).error).toMatchObject({
     code: "NOT_FOUND", requestId: (await missing.allHeaders())["x-request-id"],
   });
-  for (const response of [screen, session, restricted, missing]) {
+  const invalid = (await page.goto("/api/%00"))!;
+  expect(invalid.status()).toBe(400);
+  expect((await invalid.json()).error).toMatchObject({
+    code: "INVALID_REQUEST", requestId: (await invalid.allHeaders())["x-request-id"],
+  });
+  for (const response of [screen, session, restricted, missing, invalid]) {
     const headers = await response.allHeaders();
     expect(headers["content-security-policy"]).toContain("default-src 'none'");
     expect(headers["content-security-policy"]).toContain("object-src 'none'");

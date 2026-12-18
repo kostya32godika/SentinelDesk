@@ -1,6 +1,9 @@
 import { promoteAdmin } from "../backend/src/promote-admin.js";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import type { Request, Response } from "express";
+import { setupLimits } from "../backend/src/limits.js";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import argon2 from "argon2";
@@ -54,7 +57,7 @@ class Client {
     if (method !== "get") task = task.set("Origin", options.origin ?? origin)
       .set("X-CSRF-Token", options.csrf ?? this.csrf).send(body ?? {});
     const result = await task;
-    const cookies = result.header["set-cookie"] as string[] | undefined;
+    const cookies = result.get("Set-Cookie");
     if (cookies?.[0]) this.cookie = cookies[0].split(";")[0];
     if (result.body.csrfToken) this.csrf = result.body.csrfToken;
     return result;
@@ -88,7 +91,9 @@ test("OpenAPI перечисляет все зарегистрированные
   const specification = JSON.parse(readFileSync(new URL("../openapi.json", import.meta.url), "utf8"));
   const documented = Object.entries(specification.paths).flatMap(([path, operations]) =>
     Object.keys(operations as object).map((method) => method + " " + path));
-  const layers = application.app.router.stack.flatMap((layer) => layer.handle.stack ?? [layer]);
+  const stack = application.app.router.stack;
+  const layers = stack.flatMap((layer): typeof stack =>
+    "stack" in layer.handle && Array.isArray(layer.handle.stack) ? layer.handle.stack : [layer]);
   const registered = layers.flatMap(({ route }) => route ? [route.path].flat().flatMap((path: string) =>
     route.stack.slice(0, 1).map(({ method }) => method + " " +
       path.replace(/^\/api\//, "/").replace(/:([a-zA-Z]+)/g, "{$1}"))) : []);
@@ -244,7 +249,7 @@ test("оба каталога ограничивают страницу, сор�
     const last = await client.send("get", endpoint + filter + "&pageSize=50&page=2");
     expect(max.body.items).toHaveLength(50);
     expect(last.body).toMatchObject({ page: 2, pageSize: 50, hasMore: false });
-    expect(last.body.items.map((row) => row.name)).toEqual([prefix + " 50", prefix + " 51"]);
+    expect(last.body.items.map((row: { name: string }) => row.name)).toEqual([prefix + " 50", prefix + " 51"]);
     expect((await client.send("get", endpoint + "?id=" + last.body.items[0].id)).body.items).toEqual([last.body.items[0]]);
     expect((await client.send("get", endpoint + "?pageSize=51")).status).toBe(400);
   }
@@ -343,6 +348,27 @@ describe("этап 1 · запуск", () => {
     expect(rejected.status).toBe(403);
     expect(rejected.headers["access-control-allow-origin"]).toBeUndefined();
     expect(rejected.headers["set-cookie"]).toBeUndefined();
+    const preflight = await request.options("/api/public/requests")
+      .set("Origin", "https://other.invalid").set("Access-Control-Request-Method", "POST");
+    expect(preflight.status).toBe(403);
+    expect(preflight.headers["access-control-allow-origin"]).toBeUndefined();
+    expect(preflight.headers["access-control-allow-credentials"]).toBeUndefined();
+  });
+
+  test("ошибки JSON и неподдерживаемый тип данных не возвращают содержимое запроса", async () => {
+    const client = new Client();
+    await client.send("get", "/session");
+    const marker = randomUUID();
+    for (const type of ["application/json", "text/plain"]) {
+      const response = await request.post("/api/public/requests")
+        .set("X-Forwarded-Proto", "https").set("X-Forwarded-For", client.address)
+        .set("Cookie", client.cookie).set("Origin", origin).set("X-CSRF-Token", client.csrf)
+        .set("Content-Type", type).send('{"name":"' + marker);
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe("VALIDATION");
+      expect(response.body.error.requestId).toBe(response.headers["x-request-id"]);
+      expect(response.text.includes(marker)).toBe(false);
+    }
   });
   test("без подключения к PostgreSQL readiness возвращает 503", async () => {
     const unavailable = new URL(dbUrl);
@@ -453,14 +479,22 @@ describe("этап 2 · аккаунты", () => {
 
   test("открытая регистрация не меняет существующего администратора", async () => {
     const old = await fixture("ADMIN");
+    const staff = await login(old);
+    const snapshot = () => operator.user.findUniqueOrThrow({
+      where: { id: old.id }, include: { codes: { orderBy: { digest: "asc" } } },
+    });
+    const before = await snapshot();
     const client = new Client();
     await client.send("get", "/session");
     const start = await client.send("post", "/v2/register/start",
       { email: old.email.toUpperCase(), name: "Другой", password: password + "!" });
     expect(start.status).toBe(201);
+    expect(start.body.secret !== old.secret).toBe(true);
     expect((await client.send("post", "/v2/register/finish", { code: token(start.body.secret) })).status).toBe(401);
-    const staff = await login(old);
+    expect(isDeepStrictEqual(before, await snapshot())).toBe(true);
+    expect((await client.send("get", "/session")).body.user).toBeNull();
     expect((await staff.send("get", "/admin/users")).status).toBe(200);
+    expect((await (await login(old, 1)).send("get", "/session")).body.user.id).toBe(old.id);
   });
 
   test("успешные регистрации с разных сессий расходуют общий лимит источника до хеширования", async () => {
@@ -549,7 +583,7 @@ describe("этап 2 · аккаунты", () => {
     const recoveryCode = (await fixture()).codes[0];
     const missing = email();
     const invalid = prepareInvitation(missing).code;
-    const outcomes = [];
+    const outcomes: [number, string[], number, string, number, string[], number, string][] = [];
     for (const address of [existing.email, inactive.email, missing]) {
       const client = new Client();
       await client.send("get", "/session");
@@ -596,7 +630,7 @@ describe("этап 2 · аккаунты", () => {
     for (let count = 0; count < 12; count++) {
       expect((await client.send("post", "/v2/login/password", { email: account.email, password })).status).toBe(200);
     }
-    const overflow = new Client();
+    const overflow = Object.assign(new Client(), { address: client.address });
     await overflow.send("get", "/session");
     expect((await overflow.send("post", "/v2/login/password", { email: account.email, password })).status).toBe(429);
     expect((await client.send("post", "/v2/login/factor", { method: "totp", code: token(account.secret) })).status).toBe(200);
@@ -656,17 +690,32 @@ describe("этап 2 · аккаунты", () => {
     expect((await client.send("get", "/tickets")).status).toBe(401);
   });
 
-  test("ограничение попыток пароля действует для нормализованного адреса с разных IP", async () => {
+  test("пароль: чужой бюджет замедляет вход, но не закрывает его владельцу с другого IP", async () => {
     const account = await fixture();
     const client = new Client();
     await client.send("get", "/session");
-    for (let attempt = 0; attempt < 12; attempt++) {
-      client.address = "203.0.113." + (attempt + 12);
-      const email = attempt % 2 ? account.email : account.email.toUpperCase();
-      expect((await client.send("post", "/v2/login/password", { email, password: "An incorrect password" })).status).toBe(200);
-    }
-    client.address = "203.0.113.32";
-    expect((await client.send("post", "/v2/login/password", { email: account.email, password })).status).toBe(429);
+    const subject = bucketKey("password-subject", bucketKey("account", account.email));
+    const source = bucketKey("password-source", ipKeyGenerator(client.address));
+    const pair = bucketKey("password-pair", source + ":" + subject);
+    const resetAt = new Date(Date.now() + 120_000);
+    await operator.rateBucket.createMany({ data: [subject, source, pair].map(key => ({ key, hits: 11, resetAt })) });
+    const result = await client.send("post", "/v2/login/password", {
+      email: account.email.toUpperCase(), password: randomUUID(),
+    });
+    expect(result.status).toBe(200);
+    expect((await client.send("get", "/session")).body.user).toBeNull();
+    const factorKey = bucketKey("factor-subject", bucketKey("account", account.email));
+    const incomplete = await client.send("post", "/v2/login/factor", { method: "recovery", code: account.codes[0] });
+    expect(incomplete.status).toBe(401);
+    expect(await operator.rateBucket.count({ where: { key: factorKey } })).toBe(0);
+    const denied = await client.send("post", "/v2/login/password", { email: account.email, password });
+    expect(denied.status).toBe(429);
+    expect(Number(denied.headers["retry-after"])).toBeGreaterThan(0);
+    expect((await operator.rateBucket.findUniqueOrThrow({ where: { key: subject } }))).toMatchObject({ hits: 13, resetAt });
+    const owner = await login(account);
+    expect((await owner.send("get", "/session")).body.user.id).toBe(account.id);
+    expect((await operator.rateBucket.findUniqueOrThrow({ where: { key: factorKey } })).hits).toBe(1);
+    expect((await operator.rateBucket.findUniqueOrThrow({ where: { key: subject } })).hits).toBe(14);
   });
 
   test("Origin обязателен для небезопасных методов, токен привязан к своей сессии", async () => {
@@ -740,7 +789,7 @@ describe("этап 2 · аккаунты", () => {
     const primary = others[0];
     const listed = await primary.send("get", "/security/sessions");
     expect(listed.body.items).toHaveLength(4);
-    expect(listed.body.items.every((item) => /^[a-f0-9]{64}$/.test(item.id))).toBe(true);
+    expect(listed.body.items.every((item: { id: string }) => /^[a-f0-9]{64}$/.test(item.id))).toBe(true);
     expect((await primary.send("post", "/security/reauth",
       { method: "recovery", code: member.codes[5], password })).status).toBe(200);
     const lastCookie = primary.cookie;
@@ -768,7 +817,7 @@ describe("этап 2 · аккаунты", () => {
     const target = await login(account, 1);
     await keeper.send("post", "/security/reauth", { password, method: "recovery", code: account.codes[2] });
     const sessions = (await keeper.send("get", "/security/sessions")).body.items;
-    const id = sessions.find((item) => !item.current).id;
+    const id = sessions.find((item: { current: boolean }) => !item.current).id;
     const duplicate = Object.assign(new Client(), { cookie: keeper.cookie, csrf: keeper.csrf });
     const responses = await Promise.all([keeper, duplicate].map((client) => client.send("post", "/security/sessions/revoke", { id })));
     expect(responses.map(({ status }) => status).sort()).toEqual([200, 404]);
@@ -778,6 +827,66 @@ describe("этап 2 · аккаунты", () => {
 });
 
 describe("этап 3 · заявки", () => {
+  test("одинаковые темы у двух владельцев: комментарии, история и счётчики после смены статуса", async () => {
+    const subject = "Общий заголовок " + randomUUID();
+    const owners = [];
+    for (const body of ["Вопрос от первого автора", "Вопрос от второго автора"]) {
+      const owner = await fixture();
+      const client = await login(owner);
+      const created = await create(client, subject);
+      expect(created.status).toBe(201);
+      const id: string = created.body.id;
+      const comment = await client.send("post", "/tickets/" + id + "/comments", { body });
+      expect(comment.status).toBe(201);
+      expect(comment.body.comment.author.id).toBe(owner.id);
+      owners.push({ client, id, ownerId: owner.id, body });
+    }
+
+    const [first, second] = owners;
+    const snapshot = (id: string) => db.ticket.findUniqueOrThrow({
+      where: { id },
+      include: { comments: true, history: true },
+    });
+    const before = await snapshot(second.id);
+    const admin = await verifiedAdmin();
+    const query = "?q=" + encodeURIComponent(subject);
+    const queue = await admin.client.send("get", "/admin/tickets" + query);
+    expect(queue.status).toBe(200);
+    expect(queue.body.total).toBe(2);
+    expect(queue.body.items).toEqual(expect.arrayContaining(owners.map(({ id, ownerId }) =>
+      expect.objectContaining({ id, owner: expect.objectContaining({ id: ownerId }), status: "NEW" }))));
+
+    const changed = await admin.client.send("patch", "/admin/tickets/" + first.id, {
+      status: "IN_PROGRESS", version: 0,
+    });
+    expect(changed.status).toBe(200);
+    expect(await snapshot(second.id)).toEqual(before);
+    expect(await db.audit.count({ where: {
+      actorId: admin.account.id, action: "TICKET_STATUS", objectId: first.id,
+    } })).toBe(1);
+
+    for (const { client, id, ownerId, body } of owners) {
+      const updated = id === first.id;
+      const status = updated ? "IN_PROGRESS" : "NEW";
+      const list = await client.send("get", "/tickets" + query + "&pageSize=1");
+      expect(list.status).toBe(200);
+      expect(list.body).toMatchObject({
+        items: [{ id, status }], total: 1,
+        counts: { NEW: updated ? 0 : 1, IN_PROGRESS: updated ? 1 : 0, CLOSED: 0 },
+      });
+      const detail = await client.send("get", "/tickets/" + id);
+      expect(detail.status).toBe(200);
+      expect(detail.body).toMatchObject({
+        ticket: { id, owner: { id: ownerId }, status, version: updated ? 1 : 0 },
+        commentsTotal: 1, comments: [{ body, author: { id: ownerId } }],
+        history: [
+          { to: "NEW", actor: { id: ownerId } },
+          ...(updated ? [{ from: "NEW", to: "IN_PROGRESS", actor: { id: admin.account.id } }] : []),
+        ],
+      });
+    }
+  });
+
   test("списки, счётчики, поиск, отсутствующая и чужая карточки", async () => {
     const owner = await fixture();
     const otherOwner = await fixture();
@@ -859,7 +968,7 @@ describe("этап 3 · заявки", () => {
     for (const subject of [...subjects, prefix + "x literal"]) expect((await create(client, subject)).status).toBe(201);
     for (const subject of subjects) {
       const result = await client.send("get", "/tickets?q=" + encodeURIComponent(subject));
-      expect(result.body.items.map((row) => row.subject)).toEqual([subject]);
+      expect(result.body.items.map((row: { subject: string }) => row.subject)).toEqual([subject]);
     }
   });
 
@@ -875,6 +984,22 @@ describe("этап 3 · заявки", () => {
 });
 
 describe("этап 4 · админка", () => {
+  test("списки администрирования доступны ADMIN, личные списки остаются раздельными", async () => {
+    const guest = new Client();
+    await guest.send("get", "/session");
+    const first = await login(await fixture());
+    const second = await login(await fixture());
+    const staff = await login(await fixture("ADMIN"));
+    for (const [client, status] of [[guest, 401], [first, 403], [second, 403], [staff, 200]] as const) {
+      for (const path of ["/admin/users", "/admin/services", "/admin/audit", "/admin/tickets", "/admin/guest-requests"]) {
+        expect((await client.send("get", path)).status, path).toBe(status);
+      }
+      const tickets = await client.send("get", "/tickets");
+      expect(tickets.status).toBe(client === guest ? 401 : 200);
+      if (client !== guest) expect(tickets.body.total).toBe(0);
+    }
+  });
+
   test("поля ответов, разрешение конфликтов, аудит, деактивация услуги и блокировка", async () => {
     const owner = await fixture();
     const admin = await fixture("ADMIN");
@@ -921,7 +1046,8 @@ describe("этап 4 · админка", () => {
     expect((await staff.send("patch", account, { active: true })).status).toBe(200);
     expect((await user.send("get", "/tickets")).status).toBe(401);
     expect((await (await login(owner, 1)).send("get", "/tickets")).body.total).toBe(1);
-    expect((await staff.send("get", "/admin/audit")).body.items.some((entry) => entry.action === "USER_BLOCK" && entry.objectId === owner.id)).toBe(true);
+    const audit = await staff.send("get", "/admin/audit");
+    expect(audit.body.items).toContainEqual(expect.objectContaining({ action: "USER_BLOCK", objectId: owner.id }));
   });
 
   test("только CLI повышает роль, понижение требует подтверждения и отзывает прежний вход", async () => {
@@ -1086,7 +1212,7 @@ test("отзыв параллельно с правкой услуги сохр�
     method: "recovery", code: account.codes[3], password,
   })).status).toBe(200);
   const sessions = (await keeper.send("get", "/security/sessions")).body.items;
-  const target = sessions.find(item => !item.current);
+  const target = sessions.find((item: { current: boolean }) => !item.current);
   const row = await operator.service.create({ data: { name: randomUUID(), description: "Initial" } });
   const [update, revoke] = await Promise.all([
     client.send("patch", "/admin/services/" + row.id, { version: 0, description: "Changed" }),
@@ -1102,9 +1228,66 @@ test("отзыв параллельно с правкой услуги сохр�
   expect(await db.service.findUnique({ where: { id: row.id } })).toEqual(stored);
 });
 
+function bucketKey(scope: string, value: string) {
+  return createHmac("sha256", config.SESSION_SECRET).update("rate:v1:" + scope + ":" + value).digest("hex");
+}
+
+test("доверие к proxy ограничено настроенным адресом на первом переходе", () => {
+  const trust = application.app.get("trust proxy fn");
+  expect(trust(config.APP_PROXY_IP, 0)).toBe(true);
+  expect(trust(config.APP_PROXY_IP, 1)).toBe(false);
+  expect(trust("192.0.2.224", 0)).toBe(false);
+});
+
 describe("MFA rate limiting: атомарный резерв и разделённые бюджеты", () => {
-  const bucketKey = (scope: string, value: string) => createHmac("sha256", config.SESSION_SECRET)
-    .update("rate:v1:" + scope + ":" + value).digest("hex");
+  test("предел источника действует между аккаунтами отдельно для пароля и фактора", async () => {
+    const limits = setupLimits(db, config);
+    try {
+      const ip = new Client().address;
+      const account = limits.account(email());
+      const key = bucketKey("password-source", ipKeyGenerator(ip));
+      await operator.rateBucket.create({ data: { key, hits: 24, resetAt: new Date(Date.now() + 120_000) } });
+      const req = { ip } as Request;
+      const res = { set: vi.fn(), locals: {} } as unknown as Response;
+      const next = vi.fn();
+      await expect(limits.auth("password", () => account).before(req, res, next)).rejects.toMatchObject({ status: 429 });
+      expect(next).not.toHaveBeenCalled();
+      await limits.auth("factor", () => account).before(req, res, next);
+      expect(next).toHaveBeenCalledOnce();
+    } finally { limits.close(); }
+  });
+
+  test.each(["password", "factor"] as const)("%s: один свободный слот, два параллельных резерва", async (scope) => {
+    const limits = setupLimits(db, config);
+    try {
+      const account = limits.account(email());
+      const subject = bucketKey(scope + "-subject", account);
+      const ip = new Client().address;
+      const source = bucketKey(scope + "-source", ipKeyGenerator(ip));
+      const pair = bucketKey("password-pair", source + ":" + subject);
+      const resetAt = new Date(Date.now() + 120_000);
+      const data = [{ key: subject, hits: scope === "factor" ? 11 : 13, resetAt }];
+      if (scope === "password") data.push({ key: pair, hits: 2, resetAt });
+      await operator.rateBucket.createMany({ data });
+      const guard = limits.auth(scope, () => account);
+      const reserve = async (ip: string) => {
+        const next = vi.fn();
+        await guard.before({ ip } as Request, { set: vi.fn(), locals: {} } as unknown as Response, next);
+        expect(next).toHaveBeenCalledOnce();
+      };
+      const results = await Promise.allSettled([reserve(ip), reserve(ip)]);
+      expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      expect(results.find(result => result.status === "rejected")).toMatchObject({ reason: { status: 429 } });
+      const key = scope === "factor" ? subject : pair;
+      expect(await operator.rateBucket.findUniqueOrThrow({ where: { key } }))
+        .toMatchObject({ hits: scope === "factor" ? 13 : 4, resetAt });
+      if (scope === "factor") await expect(reserve(new Client().address)).rejects.toMatchObject({ status: 429 });
+      await operator.rateBucket.update({ where: { key }, data: { resetAt: new Date(0) } });
+      await reserve(ip);
+      expect((await operator.rateBucket.findUniqueOrThrow({ where: { key } })).hits).toBe(1);
+    } finally { limits.close(); }
+  });
+
   const accountSubject = (address: string) => bucketKey("account", address);
   const factorSourceKey = (address: string) => bucketKey("factor-source", ipKeyGenerator(address));
   const factorSubjectKey = (address: string) => bucketKey("factor-subject", accountSubject(address));
@@ -1232,12 +1415,12 @@ describe("MFA rate limiting: атомарный резерв и разделён
       .send(brotliCompressSync(raw));
     expect(rejected.status).toBe(415);
     expect(rejected.body.error.code).toBe("UNSUPPORTED_ENCODING");
-    const accepted = await request.post("/api/v2/login/password")
+    const compressed = request.post("/api/v2/login/password")
       .set("X-Forwarded-Proto", "https").set("X-Forwarded-For", client.address)
       .set("Cookie", client.cookie).set("Origin", origin).set("X-CSRF-Token", client.csrf)
-      .set("Content-Type", "application/json").set("Content-Encoding", "gzip")
-      .serialize(() => gzipSync(raw))
-      .send(gzipSync(raw));
+      .set("Content-Type", "application/json").set("Content-Encoding", "gzip");
+    compressed.write(gzipSync(raw));
+    const accepted = await compressed;
     expect(accepted.status).toBe(200);
   });
 });

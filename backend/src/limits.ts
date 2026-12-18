@@ -11,6 +11,7 @@ const minute = 60_000;
 const failureWindow = 5 * minute;
 const subjectFailures = 12;
 const sourceFailures = 24;
+const passwordPairUnderPressure = 3;
 const guestSessions = 48;
 
 type Access = "public" | "authenticated" | "admin";
@@ -116,17 +117,26 @@ export function setupLimits(db: PrismaClient, config: Config) {
     const before: RequestHandler = async (req, res, next) => {
       const account = principal(req, res);
       const source = key(scope + "-source", address(req));
-      const keys = account === undefined ? [source] : [source, key(scope + "-subject", account)];
+      const subject = account === undefined ? undefined : key(scope + "-subject", account);
+      const pair = scope === "password" && subject ? key("password-pair", source + ":" + subject) : undefined;
+      const keys = [source, subject, pair].filter((value): value is string => value !== undefined);
       res.locals.authSubject = account;
       // Reserve the attempt before password or TOTP verification. This statement
       // commits on its own, so a rolled-back MFA transaction cannot erase it, and
       // the conditional upsert in increment() is atomic for concurrent requests.
       const buckets = await increment(keys, failureWindow);
-      const quota = (bucket: Bucket) => bucket.key === source ? sourceFailures : subjectFailures;
-      const blocked = buckets.filter((bucket) => bucket.hits > quota(bucket));
+      // An unverified email may slow other sources, but cannot lock them all out.
+      // A verified MFA subject and registration retain their hard limits.
+      const pressure = pair !== undefined && buckets.some(b => b.key === subject && b.hits > subjectFailures);
+      const quota = (bucket: Bucket) => {
+        if (bucket.key === source) return sourceFailures;
+        if (pressure && bucket.key === pair) return passwordPairUnderPressure;
+        return subjectFailures;
+      };
+      const blocked = buckets.filter(b => !(pair && b.key === subject) && b.hits > quota(b));
       if (blocked.length) throw limited(res, Math.max(...blocked.map((bucket) => bucket.waitMs)));
       const hits = Math.max(...buckets.map((bucket) => bucket.hits));
-      if (hits > 3) await delay(Math.min(160, 20 * (2 ** (hits - 4))));
+      if (hits > 3) await delay(20 * 2 ** Math.min(pair ? 6 : 3, hits - 4));
       const threshold = buckets.some((bucket) => bucket.hits === quota(bucket));
       res.locals.authThresholdReached = threshold;
       if (scope === "password") res.locals.passwordThreshold = threshold;
