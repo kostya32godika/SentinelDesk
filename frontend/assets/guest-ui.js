@@ -39,8 +39,8 @@ export async function guestDetails(id, refresh) {
     const item = await api(endpoint);
     modal.body.replaceChildren(
       el("h3", {}, item.name), el("p", {}, item.email), el("p", {}, item.service.name),
-      el("p", { className: "body-text" }, item.description), el("p", {}, badge(item.status)),
-      transitions[item.status] && form([
+      el("p", { className: "body-text" }, item.description), el("p", {}, badge(item.status)));
+    if (transitions[item.status]) modal.body.append(form([
         field("Новый статус", "status", { tag: "select", choices: transitions[item.status] }),
         action("Сохранить статус"),
       ], ({ status }) => confirmedMutation("Сохранить статус", async () => {

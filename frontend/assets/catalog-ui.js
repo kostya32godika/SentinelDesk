@@ -18,9 +18,11 @@ export async function catalogPages(endpoint, render) {
       }
     };
     render(data);
-    controls.replaceChildren(
-      data.page > 1 && button("Предыдущие услуги", "secondary", () => void go(data.page - 1)),
-      data.hasMore && button("Следующие услуги", "secondary", () => void go(data.page + 1)), issue);
+    controls.hidden = data.page <= 1 && !data.hasMore;
+    controls.replaceChildren();
+    if (data.page > 1) controls.append(button("Предыдущие услуги", "secondary", () => void go(data.page - 1)));
+    if (data.hasMore) controls.append(button("Следующие услуги", "secondary", () => void go(data.page + 1)));
+    controls.append(issue);
   }
   show(first);
   return controls;

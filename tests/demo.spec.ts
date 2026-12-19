@@ -118,6 +118,9 @@ test("HTTPS · регистрация двух пользователей, от�
   }
   try {
     await visitor.goto("/request");
+    await expect(visitor.locator('link[rel="icon"]')).toHaveAttribute("href", /^data:image\/svg\+xml,/);
+    await expect(visitor.getByLabel("Услуга")).toBeVisible();
+    await expect(visitor.locator(".toolbar")).not.toContainText("false");
     await visitor.getByLabel("Имя", { exact: true }).fill(guestName);
     await visitor.getByLabel("Email", { exact: true }).fill(guestEmail);
     await visitor.getByLabel("Услуга").selectOption({ label: "Рабочее место" });
@@ -132,6 +135,20 @@ test("HTTPS · регистрация двух пользователей, от�
     await author.getByRole("link", { name: "Каталог услуг", exact: true }).click();
     const service = author.getByRole("article").filter({ has: author.getByRole("heading", { name: "Рабочее место", exact: true }) });
     await expect(service).toBeVisible();
+    const catalogDb = connectDatabase(setupUrl, 2);
+    const longName = "У".repeat(90) + unique;
+    try {
+      const fixture = await catalogDb.service.create({ data: { name: longName, description: "Проверка переноса" } });
+      try {
+        await author.setViewportSize({ width: 360, height: 800 });
+        await author.reload();
+        await expect(author.getByRole("heading", { name: longName })).toBeVisible();
+        expect(await author.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+      } finally {
+        await catalogDb.service.delete({ where: { id: fixture.id } });
+        await author.setViewportSize({ width: 1280, height: 720 });
+      }
+    } finally { await catalogDb.$disconnect(); }
     await service.getByRole("link", { name: "Создать заявку" }).click();
     const catalogDialog = author.getByRole("dialog");
     await expect(catalogDialog.getByLabel("Услуга").locator("option:checked")).toHaveText("Рабочее место");
@@ -200,6 +217,15 @@ test("HTTPS · регистрация двух пользователей, от�
     await admin.getByLabel("Поиск").fill(guestName);
     await admin.getByRole("button", { name: "Найти" }).click();
     await expect(guestRow.getByText("В работе", { exact: true })).toBeVisible();
+    await guestRow.getByRole("button", { name: "Открыть заявку" }).click();
+    await admin.getByRole("dialog").getByLabel("Новый статус").selectOption("COMPLETED");
+    await admin.getByRole("dialog").getByRole("button", { name: "Сохранить статус" }).click();
+    await expect(guestRow.getByText("Выполнена", { exact: true })).toBeVisible();
+    await guestRow.getByRole("button", { name: "Открыть заявку" }).click();
+    const completed = admin.getByRole("dialog");
+    await expect(completed.getByText("Выполнена", { exact: true })).toBeVisible();
+    await expect(completed).not.toContainText("undefined");
+    await completed.getByRole("button", { name: "Закрыть", exact: true }).click();
 
     await admin.getByRole("button", { name: "Пользователи", exact: true }).click();
     await admin.getByLabel("Поиск").fill(address);
@@ -293,6 +319,7 @@ test("публичная форма позволяет выбрать услуг
     await page.goto("/request");
     const select = page.getByLabel("Услуга");
     await expect(select.locator("option")).toHaveCount(21);
+    await expect(page.locator(".toolbar")).not.toContainText("false");
     await page.getByRole("button", { name: "Следующие услуги" }).click();
     await select.selectOption({ label: fixtures[21].name });
     await page.getByRole("button", { name: "Предыдущие услуги" }).click();

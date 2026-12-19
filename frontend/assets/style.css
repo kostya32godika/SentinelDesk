@@ -16,7 +16,7 @@
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); }
-h1, h2, h3, p { margin: 0; }
+h1, h2, h3, p { margin: 0; overflow-wrap: anywhere; }
 h1 { font-size: clamp(2rem, 3.8vw, 3rem); line-height: 1.1; letter-spacing: -.055em; }
 h2 { font-size: 1.25rem; letter-spacing: -.025em; }
 a { color: var(--accent); text-underline-offset: .22em; }
@@ -30,7 +30,7 @@ button, summary { cursor: pointer; }
 .skip { position: absolute; top: 10px; left: 10px; z-index: 20; background: var(--surface); padding: 10px; }
 .brand { display: flex; align-items: center; gap: .75rem; font-size: 1.45rem; font-weight: 650; letter-spacing: -.05em; }
 .brand b { font-weight: 650; color: var(--accent); }
-.brand-mark { width: 32px; height: 34px; background: var(--accent); display: grid; place-items: center; border-radius: 9px; }
+.brand-mark { flex: none; width: 32px; height: 34px; background: var(--accent); display: grid; place-items: center; border-radius: 9px; }
 .brand-mark::after {
   content: ""; width: 16px; height: 18px; background: #0c3430;
   clip-path: polygon(50% 0, 100% 20%, 92% 70%, 50% 100%, 8% 70%, 0 20%);
@@ -166,7 +166,7 @@ dialog::backdrop { background: #080d17be; }
 .help-topics .setting-group { padding: 1.15rem; }
 
 @media (max-width: 900px) {
-  .workspace { grid-template-columns: 188px minmax(0, 1fr); }
+  .workspace { grid-template-columns: 224px minmax(0, 1fr); }
   .columns { grid-template-columns: 1fr; }
   .section-header { flex-wrap: wrap; }
 }
@@ -174,7 +174,7 @@ dialog::backdrop { background: #080d17be; }
   .auth-layout { grid-template-columns: 1fr; }
   .auth-aside { display: none; }
   .mobile-brand { display: block; margin-bottom: 1.8rem; }
-  .workspace { grid-template-columns: 1fr; }
+  .workspace { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .sidebar { gap: .8rem; padding: .8rem 1rem; border-right: 0; border-bottom: 1px solid var(--line); }
   .sidebar-nav { display: flex; flex-wrap: wrap; }
   .sidebar-nav a, .sidebar-nav button { padding: .4rem .55rem; min-height: 38px; }
