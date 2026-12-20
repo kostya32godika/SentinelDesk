@@ -83,6 +83,42 @@ async function createTicket(page: Page, subject: string) {
   await expect(page).toHaveTitle("Заявка · SentinelDesk");
 }
 
+test("Мои заявки · счётчики статусов на пустой и заполненной странице", async ({ page }) => {
+  const url = process.env.MIGRATION_DATABASE_URL;
+  if (!url || new URL(url).pathname !== "/sentineldesk_demo" || process.env.DEMO_MODE !== "true") {
+    throw new Error("Provide an isolated demo database.");
+  }
+  const address = randomUUID() + "@browser.invalid";
+  const db = connectDatabase(url, 2);
+  const checkCounters = async (values: string[]) => {
+    for (const width of [1366, 360]) {
+      await page.setViewportSize({ width, height: 800 });
+      const cards = page.locator(".stats .stat");
+      await expect(cards.locator("span")).toHaveText(["Новая", "В работе", "Закрыта"]);
+      await expect(cards.locator("strong")).toHaveText(values);
+      for (const card of await cards.all()) await expect(card).toBeVisible();
+      await expect(page.locator("body")).not.toContainText("[object HTMLDivElement]");
+    }
+  };
+  try {
+    await signup(page, "Демо Пользователь", address);
+    await expect(page.getByText("Заявок по этим условиям пока нет.")).toBeVisible();
+    await checkCounters(["0", "0", "0"]);
+    const owner = await db.user.findUniqueOrThrow({ where: { email: address } });
+    const service = await db.service.findFirstOrThrow({ where: { active: true } });
+    const statuses = ["NEW", "IN_PROGRESS", "IN_PROGRESS", "CLOSED", "CLOSED", "CLOSED"] as const;
+    await db.ticket.createMany({ data: statuses.map((status, i) => ({
+      ownerId: owner.id, serviceId: service.id, status, subject: "Заявка " + (i + 1), description: "Проверка счётчиков",
+    })) });
+    await page.reload();
+    await expect(page.getByText("Всего 6 · страница 1 из 1")).toBeVisible();
+    await checkCounters(["1", "2", "3"]);
+  } finally {
+    await db.$disconnect();
+    await removeBrowserFixtures(url, [address]);
+  }
+});
+
 test("HTTPS · регистрация двух пользователей, ответ, закрытие и блокировка", async ({ browser }) => {
   const dbUrl = process.env.DATABASE_URL;
   const key = process.env.TOTP_KEY;

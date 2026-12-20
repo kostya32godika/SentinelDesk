@@ -10,7 +10,7 @@ export function ticketsPage(content) {
     endpoint: "/tickets", headings: ["Тема", "Услуга", "Статус", "Обновлена"],
     hint: "Поиск по теме, описанию или услуге", withStatus: true, empty: "Заявок по этим условиям пока нет.",
     row: (item) => [link(item.subject, "/tickets/" + item.id), item.service.name, badge(item.status), date(item.updatedAt)],
-    stats: (counts) => totals.replaceChildren(Object.entries(statusNames).map(([status, title]) =>
+    stats: (counts) => totals.replaceChildren(...Object.entries(statusNames).map(([status, title]) =>
       el("div", { className: "panel stat" }, el("span", {}, title), el("strong", {}, counts[status])))),
   });
   content.replaceChildren(sectionHeader("Мои заявки", "Создавайте заявки и следите за ответами поддержки.",
